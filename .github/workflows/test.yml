@@ -1,0 +1,59 @@
+# Runs the test suite on Windows under both PowerShell engines and on
+# Ubuntu/macOS under PowerShell 7, plus BOM and syntax checks on the scripts.
+# 在 Windows 上分别用两个 PowerShell 引擎、在 Ubuntu/macOS 上用 PowerShell 7
+# 运行测试套件，并检查脚本的 BOM 与语法。
+name: tests
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, so the BOM is
+      # load-bearing - fail fast if an edit ever drops it.
+      # Windows PowerShell 5.1 会把无 BOM 的 UTF-8 当 ANSI 读取，BOM 不可缺失。
+      - name: Check UTF-8 BOM on PowerShell scripts
+        shell: pwsh
+        run: |
+          $bad = @('Repair-CopilotChatSession.ps1', 'tests/Invoke-Tests.ps1') | Where-Object {
+            $b = [System.IO.File]::ReadAllBytes((Resolve-Path $_).Path)[0..2]
+            -not ($b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+          }
+          if ($bad) { Write-Error ("Missing UTF-8 BOM: " + ($bad -join ', ')) }
+
+      - name: Syntax check (PowerShell AST)
+        shell: pwsh
+        run: |
+          foreach ($f in 'Repair-CopilotChatSession.ps1', 'tests/Invoke-Tests.ps1') {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$null, [ref]$errs)
+            if ($errs) { $errs | ForEach-Object { Write-Error $_.ToString() } }
+          }
+
+      - name: Test suite on Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\Invoke-Tests.ps1
+
+      - name: Test suite on PowerShell 7
+        shell: pwsh
+        run: .\tests\Invoke-Tests.ps1
+
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test suite on PowerShell 7
+        shell: pwsh
+        run: ./tests/Invoke-Tests.ps1

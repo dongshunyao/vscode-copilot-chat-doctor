@@ -1,0 +1,6 @@
+# Normalize line endings; PowerShell scripts check out with CRLF on all platforms.
+# 统一换行符；PowerShell 脚本在所有平台检出时使用 CRLF。
+* text=auto
+*.ps1 text eol=crlf
+*.md text eol=lf
+LICENSE text eol=lf

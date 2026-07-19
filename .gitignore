@@ -1,0 +1,6 @@
+# Backups written by the repair script next to session files (never in-repo)
+# 修复脚本写在会话文件旁的备份（不应进入仓库）
+*.bak
+
+# Local test leftovers / 本地测试残留
+ccd-test-*/
