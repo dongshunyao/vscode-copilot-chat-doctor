@@ -1,8 +1,10 @@
 ﻿<#
 .SYNOPSIS
     Repairs VS Code GitHub Copilot chat sessions that will not open from the
-    chat history list.
-    修复在 VS Code GitHub Copilot 历史对话列表中点击后无法打开的会话。
+    chat history list, and rebuilds headers synthesized by this tool before
+    v1.1.0 that made every save of the session fail.
+    修复在 VS Code GitHub Copilot 历史对话列表中点击后无法打开的会话，并重建
+    本工具 v1.1.0 之前合成的、会导致会话保存必失败的头部。
 
 .DESCRIPTION
     VS Code stores each Copilot chat session as a .jsonl log file. The first
@@ -13,11 +15,21 @@
     file. Either way, clicking the session in the history list silently does
     nothing.
 
+    A third defect breaks saving instead of opening: a line-1 header that
+    lacks inputState.mode - notably the headers this tool itself synthesized
+    before v1.1.0. VS Code opens such a session, but every attempt to
+    persist it fails ("error diffing at .inputState.mode", surfaced once per
+    window as an "Error serializing chat session for storage" dialog), and
+    messages added afterwards are lost when the window closes.
+
     This script scans all known session storage locations (workspace
     sessions, empty-window sessions and transferred sessions, for VS Code
-    Stable / Insiders / VSCodium), detects both variants, and repairs them:
-    it prepends a synthesized,
-    minimal initialization record and/or rewrites the file without the BOM.
+    Stable / Insiders / VSCodium), detects all three defects, and repairs
+    them: it prepends a synthesized, minimal initialization record, rewrites
+    the file without the BOM, and/or rebuilds a mode-less header - the
+    latter only when the header matches this tool's own former template
+    character for character, so nothing this tool did not create is ever
+    rewritten.
     All chat content already in the file is preserved byte for byte. Files
     damaged in any other way (unparseable lines, a kind:0 record that is not
     the line-1 header) are skipped and reported, never guessed at. Only
@@ -29,11 +41,16 @@
     '{"kind":0,...}' 初始状态记录，后续每行是增量修改。官方 issue
     （microsoft/vscode#308730）记录了两种损坏变体：首行缺失（VS Code 的偶发
     bug），或文件开头混入 UTF-8 BOM。两种情况下点击历史条目都毫无反应。
-    本脚本扫描所有已知的会话存储位置，修复这两种变体：补上合成的最小初始化
-    记录，和/或去掉 BOM 重写文件。文件中已有的聊天内容逐字节保留。其他形式
-    的损坏（无法解析的行、kind:0 记录不是首行头部）一律跳过并报告，绝不瞎
-    猜。仅支持会话数据格式版本 3（VS Code 自该存储出现以来写入的唯一版本）；
-    检测到未知版本的位置会被报告并保持原样。
+    第三种缺陷坏的不是打开而是保存：首行头部缺少 inputState.mode——尤其是
+    本工具 v1.1.0 之前自己合成的头部。VS Code 能打开这样的会话，但每次持久
+    化都会失败（"error diffing at .inputState.mode"，每个窗口以"序列化聊天
+    会话以进行存储时出错"对话框提示一次），之后新增的消息在窗口关闭时丢失。
+    本脚本扫描所有已知的会话存储位置，修复这三种缺陷：补上合成的最小初始化
+    记录、去掉 BOM 重写文件、和/或重建缺 mode 的头部——重建仅在头部与本工
+    具旧版模板逐字符一致时进行，绝不重写非本工具生成的内容。文件中已有的聊
+    天内容逐字节保留。其他形式的损坏（无法解析的行、kind:0 记录不是首行头
+    部）一律跳过并报告，绝不瞎猜。仅支持会话数据格式版本 3（VS Code 自该存
+    储出现以来写入的唯一版本）；检测到未知版本的位置会被报告并保持原样。
 
 .PARAMETER Language
     Output language: 'auto' (default, follows the system language settings),
@@ -104,6 +121,7 @@
 
 .NOTES
     Project : vscode-copilot-chat-doctor
+    Version : 1.1.0
     License : Apache-2.0
     Exit codes / 退出码 :
         0 = success, nothing left to do (including "nothing to repair"; a
@@ -222,10 +240,12 @@ $Messages = @{
         ReasonNoInit      = 'missing kind:0 header line'
         ReasonBom         = 'stray UTF-8 BOM at file start'
         ReasonBoth        = 'UTF-8 BOM + missing kind:0 header line'
+        ReasonSaveCrash   = 'header lacks inputState.mode - the session opens but VS Code fails to save it'
         SkippedItem       = '    [SKIPPED]   {0}  line {1} holds a kind:0 record that is not the line-1 header; please inspect manually'
         SkippedBadLine    = '    [SKIPPED]   {0}  line {1} is not valid JSON - damaged beyond a missing header; left untouched'
         SkippedBadOp      = '    [SKIPPED]   {0}  line {1} is not a recognized session log record; left untouched'
         SkippedVersion    = '    [SKIPPED]   {0} file(s): this location uses session schema version {1}, but this tool only knows version {2}. Update the tool.'
+        SkippedForeignHdr = '    [SKIPPED]   {0}  header lacks inputState.mode (VS Code cannot save this session) but does not match the template this tool synthesizes; left untouched - please report this file'
         FailedValidate    = '    [FAILED]    {0}  synthesized record failed JSON validation'
         FailedBackup      = '    [FAILED]    {0}  could not create backup: {1}'
         FailedTempCheck   = '    [FAILED]    {0}  repaired copy failed validation; original file left untouched'
@@ -240,7 +260,7 @@ $Messages = @{
         BackupNote        = '  Backups were written next to each repaired file (*.jsonl.bak). Use -RestoreBackups to undo.'
         ReloadHint        = 'Now restart VS Code (or run "Developer: Reload Window" from the Command Palette). The repaired sessions should open again.'
         DryRunHint        = 'Run the script again without -DryRun to apply these repairs.'
-        AllGoodHint       = 'Great news - no session shows the corruption this tool repairs (missing header / BOM).'
+        AllGoodHint       = 'Great news - no session shows the defects this tool repairs (missing header / BOM / mode-less header).'
         FailHint          = 'Some sessions could not be repaired. They were left unchanged (or restored from backup).'
         SkippedHint       = 'Some files were skipped and need manual inspection - see the skipped entries above.'
         ScanFailHint      = 'Some locations could not be scanned (see the errors above) - the results are incomplete.'
@@ -289,10 +309,12 @@ $Messages = @{
         ReasonNoInit      = '缺少 kind:0 初始化首行'
         ReasonBom         = '文件开头混入了 UTF-8 BOM'
         ReasonBoth        = 'BOM + 缺少 kind:0 初始化首行'
+        ReasonSaveCrash   = '头部缺少 inputState.mode——会话能打开但 VS Code 保存必失败'
         SkippedItem       = '    [已跳过]   {0}  第 {1} 行的 kind:0 记录不是合法的首行头部，结构异常，建议人工检查'
         SkippedBadLine    = '    [已跳过]   {0}  第 {1} 行不是合法 JSON——损坏不止缺首行，已保持原样'
         SkippedBadOp      = '    [已跳过]   {0}  第 {1} 行不是可识别的会话日志记录，已保持原样'
         SkippedVersion    = '    [已跳过]   {0} 个文件：此位置使用会话数据格式版本 {1}，本工具仅支持版本 {2}，请更新工具。'
+        SkippedForeignHdr = '    [已跳过]   {0}  头部缺少 inputState.mode（VS Code 无法保存该会话），但与本工具的合成模板不符，已保持原样，欢迎提 issue 反馈'
         FailedValidate    = '    [失败]     {0}  合成的初始化记录未通过 JSON 校验'
         FailedBackup      = '    [失败]     {0}  无法创建备份：{1}'
         FailedTempCheck   = '    [失败]     {0}  修复副本未通过校验，原文件保持未动'
@@ -307,7 +329,7 @@ $Messages = @{
         BackupNote        = '  备份已写在每个被修复文件旁（*.jsonl.bak）。如需撤销修复，可运行 -RestoreBackups。'
         ReloadHint        = '现在请重启 VS Code（或在命令面板执行 "Developer: Reload Window"），之后上述会话即可正常打开。'
         DryRunHint        = '确认无误后，去掉 -DryRun 再次运行即可实际修复。'
-        AllGoodHint       = '太好了，没有发现本工具所修复类型的损坏（缺首行 / BOM）。'
+        AllGoodHint       = '太好了，没有发现本工具所修复类型的缺陷（缺首行 / BOM / 缺 mode 的头部）。'
         FailHint          = '部分会话修复失败，这些文件保持原样（或已从备份还原）。'
         SkippedHint       = '部分文件被跳过，需要人工检查——见上方的跳过条目。'
         ScanFailHint      = '部分位置无法扫描（见上方错误），以上结果并不完整。'
@@ -420,6 +442,37 @@ function Get-InitRecord {
     $o = ConvertFrom-JsonSafe $t
     if ((Get-RecordShape $o) -eq 0) { return $o }
     return $null
+}
+
+# Detect a line-1 header that VS Code can open but never save: session data
+# format version 3, a non-null inputState, and a 'mode' that is missing or
+# null. On every save, VS Code diffs the state loaded from disk against the
+# live state, and the mode comparator reads a.id without a null guard
+# ((a, b) => a.id === b.id in chatSessionOperationLog.ts, identical in
+# 1.129.1 and 1.130.0): the write throws "error diffing at
+# .inputState.mode", VS Code shows one "Error serializing chat session for
+# storage" dialog per window, and everything typed afterwards is lost when
+# the window closes. A mode of the wrong type (a string, an object without
+# id) does NOT crash - the differ just records an update - so only
+# missing/null counts. Headers of other schema versions are not judged.
+# 检测 VS Code 能打开却永远无法保存的首行头部：数据格式版本 3、inputState
+# 非 null、且 'mode' 缺失或为 null。每次保存时 VS Code 都会用磁盘加载的状
+# 态与内存状态做 diff，而 mode 的比较器不做空值保护就读取 a.id
+# （chatSessionOperationLog.ts 中的 (a, b) => a.id === b.id，1.129.1 与
+# 1.130.0 完全一致）：写入抛出 "error diffing at .inputState.mode"，每个窗
+# 口弹一次“序列化聊天会话以进行存储时出错”对话框，此后输入的内容都会在窗
+# 口关闭时丢失。mode 类型不对（字符串、无 id 的对象）并不会崩——差分器只
+# 是多记一次更新——因此仅缺失/null 才算。其他数据格式版本的头部不做评判。
+function Test-SaveCrashHeader {
+    param($InitObj)
+    $v = (Get-JsonProp $InitObj 'v').Value
+    $ver = Get-JsonProp $v 'version'
+    if ($null -eq $ver -or $ver.Value -ne $script:KnownSchemaVersion) { return $false }
+    $inputState = Get-JsonProp $v 'inputState'
+    if ($null -eq $inputState -or $null -eq $inputState.Value) { return $false }
+    if ($inputState.Value -isnot [System.Management.Automation.PSCustomObject]) { return $true }
+    $mode = Get-JsonProp $inputState.Value 'mode'
+    return ($null -eq $mode -or $null -eq $mode.Value)
 }
 
 # Check whether a file starts with a UTF-8 BOM. VS Code's session reader
@@ -559,18 +612,34 @@ function Get-WorkspaceLabel {
 # purpose: copying the first line of another healthy session (what an earlier
 # version of this tool did) can leak that session's messages and titles into
 # the repaired one, because kind:2 ops append to - not replace - the requests
-# array. Field set matches VS Code's schema version 3.
+# array. Field set matches VS Code's schema version 3. inputState.mode (set
+# to VS Code's own default, agent) is load-bearing: without it every save of
+# the session crashes VS Code's differ (see Test-SaveCrashHeader).
 # 构造最小的 kind:0 初始化记录。刻意从零合成：如果照抄另一个健康会话的首行
 # （本工具的早期版本就是这么做的），由于 kind:2 操作是对 requests 数组“追加”
 # 而非“替换”，会把那个会话的消息和标题泄漏进被修复的会话。字段集与 VS Code
-# 数据格式版本 3 一致。
+# 数据格式版本 3 一致。inputState.mode（取 VS Code 自己的默认值 agent）不可
+# 缺少：缺了它，会话的每次保存都会让 VS Code 的差分器崩溃（见
+# Test-SaveCrashHeader）。
 function New-InitRecord {
     param([string]$SessionId, [long]$CreationMs)
     return '{"kind":0,"v":{"version":' + $script:KnownSchemaVersion +
         ',"creationDate":' + $CreationMs +
         ',"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $SessionId +
-        '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[]}}}'
+        '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[],"mode":{"id":"agent","kind":"agent"}}}}'
 }
+
+# The exact header template this tool synthesized up to v1.0.0 (and its
+# private ancestor script): schema version 3, no inputState.mode. Only a
+# first line matching this template character for character is ever rebuilt
+# - regenerating it from the captured creationDate and the file name loses
+# nothing. Any other mode-less header is someone else's data and is skipped
+# instead of rewritten.
+# 本工具直到 v1.0.0（以及其私有前身脚本）合成的头部模板原文：数据格式版本
+# 3、无 inputState.mode。只有与该模板逐字符一致的首行才会被重建——用捕获
+# 的 creationDate 加文件名重新生成不会丢失任何信息。其他缺 mode 的头部属于
+# 别人的数据，一律跳过而不是重写。
+$script:LegacySynthHeaderPattern = '^\{"kind":0,"v":\{"version":3,"creationDate":(-?\d+),"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"[^"]*","hasPendingEdits":false,"requests":\[\],"pendingRequests":\[\],"inputState":\{"attachments":\[\]\}\}\}$'
 
 # Atomically swap a validated temporary file over its target: File.Replace
 # where the file system supports it, a guarded Move-Item otherwise. Shared by
@@ -868,7 +937,8 @@ for ($i = 0; $i -lt $locations.Count; $i++) {
         # a file with a BOM is broken for VS Code even if line 1 looks fine.
         # StreamReader 会自动跳过 BOM，因此需单独探测：即使首行看起来正常，
         # 带 BOM 的文件对 VS Code 来说仍是损坏的。
-        $initObj = Get-InitRecord (Read-FirstLine $f.FullName)
+        $firstLine = Read-FirstLine $f.FullName
+        $initObj = Get-InitRecord $firstLine
         $hasBom = Test-Utf8Bom $f.FullName
         # Note the schema version of the first parseable line-1 header in
         # this location (BOM-carrying files included); an unknown version
@@ -878,10 +948,25 @@ for ($i = 0; $i -lt $locations.Count; $i++) {
         if ($initObj -and $locVer -eq 0 -and $null -ne $initObj.v.version) {
             try { $locVer = [int]$initObj.v.version } catch { }
         }
-        if ($initObj -and -not $hasBom) {
+        # A header without inputState.mode opens but can never be saved
+        # (see Test-SaveCrashHeader). When it is this tool's own former
+        # template, capture its creationDate for the rebuild; any other
+        # mode-less header is skipped in Pass 2.
+        # 缺 inputState.mode 的头部能打开但永远无法保存（见
+        # Test-SaveCrashHeader）。若它正是本工具旧版的模板，捕获其
+        # creationDate 供重建使用；其他缺 mode 的头部在第二遍中跳过。
+        $saveCrash = $false
+        $headerMs = $null
+        if ($initObj -and (Test-SaveCrashHeader $initObj)) {
+            $saveCrash = $true
+            if ($firstLine -cmatch $script:LegacySynthHeaderPattern) {
+                try { $headerMs = [long]$Matches[1] } catch { }
+            }
+        }
+        if ($initObj -and -not $hasBom -and -not $saveCrash) {
             $healthyCount++
         } else {
-            $broken.Add([pscustomobject]@{ File = $f; HasBom = $hasBom; FirstIsInit = [bool]$initObj })
+            $broken.Add([pscustomobject]@{ File = $f; HasBom = $hasBom; FirstIsInit = [bool]$initObj; SaveCrash = $saveCrash; HeaderMs = $headerMs })
         }
     }
     $loc | Add-Member -NotePropertyName HealthyCount -NotePropertyValue $healthyCount
@@ -966,11 +1051,30 @@ foreach ($loc in $locations) {
                 continue
             }
 
-            # Decide the repair. A valid line-1 header means the only problem
-            # is the BOM; otherwise synthesize the missing header.
-            # 决定修复内容。首行头部合法则问题只在 BOM；否则合成缺失的头部。
+            # Decide the repair. Three cases: a header this tool once
+            # synthesized without inputState.mode (rebuild it, dropping the
+            # old first line), a valid header whose only problem is the BOM,
+            # or a missing header (synthesize it).
+            # 决定修复内容。三种情况：本工具旧版合成的缺 inputState.mode 头
+            # 部（重建并丢弃旧首行）、头部合法而问题只在 BOM、或头部缺失
+            # （合成补上）。
             $newLine = $null
-            if ($b.FirstIsInit) {
+            $dropLine1 = $false
+            if ($b.FirstIsInit -and $b.SaveCrash) {
+                # No captured creationDate means the mode-less header is not
+                # this tool's template - never rewrite a header this tool
+                # did not create.
+                # 没有捕获到 creationDate，说明这个缺 mode 的头部不是本工具
+                # 的模板——绝不重写非本工具生成的头部。
+                if ($null -eq $b.HeaderMs) {
+                    $skipped++
+                    Write-Host ($M.SkippedForeignHdr -f $id) -ForegroundColor Yellow
+                    continue
+                }
+                $reason = $M.ReasonSaveCrash
+                $newLine = New-InitRecord -SessionId $id -CreationMs $b.HeaderMs
+                $dropLine1 = $true
+            } elseif ($b.FirstIsInit) {
                 $reason = $M.ReasonBom
             } else {
                 if ($b.HasBom) { $reason = $M.ReasonBoth } else { $reason = $M.ReasonNoInit }
@@ -979,7 +1083,9 @@ foreach ($loc in $locations) {
                 $ctUtc = [System.IO.File]::GetCreationTimeUtc($f.FullName)
                 $ms = (New-Object System.DateTimeOffset($ctUtc, [TimeSpan]::Zero)).ToUnixTimeMilliseconds()
                 $newLine = New-InitRecord -SessionId $id -CreationMs $ms
+            }
 
+            if ($newLine) {
                 # Validate the synthesized record before doing anything.
                 # 在做任何动作之前先校验合成记录本身。
                 $chk = Get-InitRecord $newLine
@@ -1045,12 +1151,13 @@ foreach ($loc in $locations) {
             }
 
             # Transactional write: build the repaired copy next to the target
-            # (synthesized header, then the original bytes with any BOM
-            # skipped - a raw stream copy, so the existing content is
-            # preserved exactly), validate it, then swap it in atomically.
+            # (synthesized header, then the original bytes - a raw stream
+            # copy that skips any BOM and, for a rebuilt header, the original
+            # first line - so the existing content is preserved exactly),
+            # validate it, then swap it in atomically.
             # 事务式写入：在目标文件旁生成修复副本（先写合成头部，再原样复制
-            # 原文件字节、跳过 BOM——纯字节流复制，已有内容分毫不差），校验
-            # 通过后原子替换。
+            # 原文件字节——纯字节流复制，跳过 BOM，重建头部时也越过原首行，
+            # 已有内容分毫不差），校验通过后原子替换。
             $out = [System.IO.File]::Create($tmpPath)
             try {
                 if ($newLine) {
@@ -1060,6 +1167,13 @@ foreach ($loc in $locations) {
                 $in = [System.IO.File]::OpenRead($f.FullName)
                 try {
                     if ($b.HasBom) { $null = $in.Seek(3, [System.IO.SeekOrigin]::Begin) }
+                    if ($dropLine1) {
+                        # The rebuilt header replaces the original first
+                        # line: advance past it before copying the rest.
+                        # 重建的头部取代原首行：先越过原首行再复制其余内容。
+                        $bt = $in.ReadByte()
+                        while ($bt -ne -1 -and $bt -ne 10) { $bt = $in.ReadByte() }
+                    }
                     $in.CopyTo($out)
                 } finally {
                     $in.Dispose()

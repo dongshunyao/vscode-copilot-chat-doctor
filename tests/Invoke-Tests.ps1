@@ -78,11 +78,26 @@ function New-FixtureDir {
 }
 
 function New-InitLine([string]$Id) {
+    return '{"kind":0,"v":{"version":3,"creationDate":1750000000000,"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $Id + '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[],"mode":{"id":"agent","kind":"agent"}}}}'
+}
+
+# The header this tool synthesized up to v1.0.0: valid, but no
+# inputState.mode - VS Code opens the session yet every save crashes its
+# differ ("error diffing at .inputState.mode"). v1.1.0 must rebuild it.
+# 本工具 v1.0.0 及之前合成的头部：合法，但缺 inputState.mode——VS Code 能
+# 打开会话，但每次保存都会让差分器崩溃（"error diffing at
+# .inputState.mode"）。v1.1.0 必须重建它。
+function New-LegacyInitLine([string]$Id) {
     return '{"kind":0,"v":{"version":3,"creationDate":1750000000000,"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $Id + '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[]}}}'
 }
 
-# Same header shape, but a schema version this tool does not know.
-# 同样形态的头部，但数据格式版本是本工具不认识的。
+# Same shape as the legacy header, but a schema version this tool does not
+# know. Doubles as the version-gate probe: it also lacks inputState.mode,
+# and must NOT be flagged for that (the save-crash check only judges the
+# version it understands).
+# 与旧版头部同形态，但数据格式版本是本工具不认识的。同时兼任版本门禁探针：
+# 它同样缺 inputState.mode，但绝不能因此被标记（保存崩溃检查只评判它理解
+# 的版本）。
 function New-InitLineV4([string]$Id) {
     return '{"kind":0,"v":{"version":4,"creationDate":1750000000000,"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $Id + '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[]}}}'
 }
@@ -147,6 +162,7 @@ try {
     $l1 = @([System.IO.File]::ReadAllLines($p1))
     $j1 = $l1[0] | ConvertFrom-Json
     Assert ($j1.kind -eq 0 -and $j1.v.sessionId -eq $idNoInit1 -and $j1.v.version -eq 3) 'prepended record: kind 0, right id, version 3'
+    Assert ($j1.v.inputState.mode.id -eq 'agent' -and $j1.v.inputState.mode.kind -eq 'agent') 'prepended record carries inputState.mode (VS Code cannot save without it)'
     Assert ($l1[1] -like '*customTitle*') 'original first line preserved as line 2'
 
     $pBomOnly = Join-Path $fx "$idBomOnly.jsonl"
@@ -301,6 +317,7 @@ try {
     Assert ($r.Exit -eq 2) 'unknown-version run exits 2'
     Assert ($r.Out -like '*session schema version 4*') 'unknown version reported'
     Assert ($r.Out -like '*2 scanned | 1 healthy | 0 repaired | 1 skipped | 0 failed*') 'broken neighbor skipped, not repaired'
+    Assert (-not ($r.Out -like '*inputState.mode*')) 'v4 header without mode is NOT flagged as unsaveable (unknown version is not judged)'
     Assert ((Get-Hash (Join-Path $fx7 "$idV4Bad.jsonl")) -eq $preV4) 'file next to an unknown version left untouched'
     Assert (-not (Get-ChildItem $fx7 -Filter '*.bak')) 'no backup written in the blocked location'
     Remove-Item $fx7 -Recurse -Force
@@ -410,6 +427,65 @@ try {
     Assert ($r.Out.Contains('results are incomplete')) 'incomplete results called out'
     Assert (-not ($r.Out -like '*Great news*')) 'no all-good claim on enumeration failure'
     Remove-Item $fx12 -Recurse -Force
+
+    # -----------------------------------------------------------------------
+    Write-Host 'T17: mode-less headers from <=1.0.0 are rebuilt / 重建 <=1.0.0 合成的缺 mode 头部'
+    # VS Code opens such sessions, but every save fails ("error diffing at
+    # .inputState.mode") and messages typed after the repair are lost when
+    # the window closes. The rebuild must keep the session id (file name),
+    # the original creationDate, and every line below the header.
+    # VS Code 能打开这类会话，但每次保存都失败（"error diffing at
+    # .inputState.mode"），修复后输入的消息在窗口关闭时丢失。重建必须保留
+    # 会话 ID（文件名）、原 creationDate 以及头部之下的每一行。
+    $fx13 = New-FixtureDir
+    $idLegacy = 'dede0001-0000-0000-0000-000000000001'
+    $idModern = 'dede0002-0000-0000-0000-000000000002'
+    $pLegacy = Join-Path $fx13 "$idLegacy.jsonl"
+    [System.IO.File]::WriteAllText($pLegacy, ((New-LegacyInitLine $idLegacy) + "`n" + '{"kind":1,"k":["customTitle"],"v":"Repaired by 1.0.0"}' + "`n" + $kind2Hi + "`n"), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $fx13 "$idModern.jsonl"), ((New-InitLine $idModern) + "`n" + $kind2Hi + "`n"), $utf8NoBom)
+    $preLegacyLines = @([System.IO.File]::ReadAllLines($pLegacy))
+    $preLegacyHash = Get-Hash $pLegacy
+    $r = Invoke-Doctor @('-Path', $fx13, '-Language', 'en')
+    Assert ($r.Exit -eq 0) 'T17 repair exits 0'
+    Assert ($r.Out -like '*2 scanned | 1 healthy | 1 repaired | 0 skipped | 0 failed*') 'legacy header repaired, modern header healthy'
+    Assert ($r.Out -like '*VS Code fails to save*') 'save-crash reason shown'
+    Assert ($r.Out -like '*Repaired by 1.0.0*') 'session title shown for the rebuilt file'
+    $lFix = @([System.IO.File]::ReadAllLines($pLegacy))
+    Assert ($lFix.Count -eq $preLegacyLines.Count) 'line count unchanged by the rebuild'
+    $jFix = $lFix[0] | ConvertFrom-Json
+    Assert ($jFix.v.inputState.mode.id -eq 'agent' -and $jFix.v.inputState.mode.kind -eq 'agent') 'rebuilt header carries inputState.mode'
+    Assert ($jFix.v.sessionId -eq $idLegacy -and $jFix.v.creationDate -eq 1750000000000) 'session id and original creationDate preserved'
+    $tailSame = $true
+    for ($t = 1; $t -lt $lFix.Count; $t++) { if ($lFix[$t] -cne $preLegacyLines[$t]) { $tailSame = $false } }
+    Assert $tailSame 'every line below the header preserved byte-for-byte'
+    Assert ((Get-Hash "$pLegacy.bak") -eq $preLegacyHash) 'backup holds the pre-rebuild bytes'
+    $r = Invoke-Doctor @('-Path', $fx13, '-Language', 'en')
+    Assert ($r.Exit -eq 0 -and $r.Out -like '*2 scanned | 2 healthy | 0 repaired*') 'second run reports both healthy (rebuild is idempotent)'
+    Remove-Item $fx13 -Recurse -Force
+
+    # -----------------------------------------------------------------------
+    Write-Host 'T18: mode-less headers not from this tool are skipped / 非本工具合成的缺 mode 头部只跳过'
+    # Both files crash VS Code's save path, but neither matches the template
+    # this tool synthesizes - rewriting them could destroy data the tool
+    # does not understand, so they are reported and left alone.
+    # 两个文件都会让 VS Code 的保存路径崩溃，但都不是本工具合成的模板——重
+    # 写它们可能毁掉工具不理解的数据，因此只报告、不动手。
+    $fx14 = New-FixtureDir
+    $idForeign = 'fefe0001-0000-0000-0000-000000000001'    # extra field / 多一个字段
+    $idNullMode = 'fefe0002-0000-0000-0000-000000000002'   # explicit "mode":null also crashes the differ / 显式 "mode":null 同样让差分器崩溃
+    [System.IO.File]::WriteAllText((Join-Path $fx14 "$idForeign.jsonl"), ('{"kind":0,"v":{"version":3,"creationDate":1750000000000,"customTitle":"kept","initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $idForeign + '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[]}}}' + "`n"), $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path $fx14 "$idNullMode.jsonl"), ('{"kind":0,"v":{"version":3,"creationDate":1750000000000,"initialLocation":"panel","responderUsername":"GitHub Copilot","sessionId":"' + $idNullMode + '","hasPendingEdits":false,"requests":[],"pendingRequests":[],"inputState":{"attachments":[],"mode":null}}}' + "`n"), $utf8NoBom)
+    $pre14 = @{}
+    foreach ($f in Get-ChildItem $fx14 -Filter '*.jsonl') { $pre14[$f.Name] = Get-Hash $f.FullName }
+    $r = Invoke-Doctor @('-Path', $fx14, '-Language', 'en')
+    Assert ($r.Exit -eq 2) 'T18 exits 2 (skipped, none failed)'
+    Assert ($r.Out -like '*2 scanned | 0 healthy | 0 repaired | 2 skipped | 0 failed*') 'both foreign mode-less headers skipped, neither healthy'
+    Assert ($r.Out -like '*does not match the template*') 'foreign-header skip reason shown'
+    $unchanged14 = $true
+    foreach ($n in $pre14.Keys) { if ((Get-Hash (Join-Path $fx14 $n)) -ne $pre14[$n]) { $unchanged14 = $false } }
+    Assert $unchanged14 'both files left byte-identical'
+    Assert (-not (Get-ChildItem $fx14 -Filter '*.bak')) 'no backups written in T18'
+    Remove-Item $fx14 -Recurse -Force
 } finally {
     foreach ($d in $script:FixtureDirs) {
         Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue

@@ -6,7 +6,7 @@
 
 > **适用范围**：仅针对 **Visual Studio Code 中的 GitHub Copilot Chat**（稳定版 / Insiders / VSCodium）。不适用于 Microsoft Copilot（Windows / Edge / M365），也不适用于 Visual Studio、JetBrains IDE、Xcode 或 Copilot CLI 中的 GitHub Copilot——它们的会话存储方式各不相同。
 
-一个单文件 PowerShell 脚本，用于修复 VS Code GitHub Copilot 中**在历史对话列表里能看到、点击却毫无反应打不开**的聊天会话。
+一个单文件 PowerShell 脚本，用于修复 VS Code GitHub Copilot 中**在历史对话列表里能看到、点击却毫无反应打不开**的聊天会话。自 v1.1.0 起，还能修复**能打开但再也保存不上**的会话（弹框"序列化聊天会话以进行存储时出错 … error diffing at .inputState.mode"）——这是本工具 v1.1.0 之前写出的头部留下的后遗症，详见常见问题。
 
 - 同时支持 Windows PowerShell 5.1 **和** PowerShell 7+（Windows、macOS、Linux）
 - 自动扫描 VS Code 稳定版、Insiders 和 VSCodium
@@ -43,28 +43,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Repair-CopilotChatSession.
 
 微软已在 VS Code 1.117（[microsoft/vscode#309292](https://github.com/microsoft/vscode/pull/309292)，2026 年 4 月）修复了产生损坏的*一个根源*：此前一次失败的磁盘写入会让内存中的日志误以为初始记录已经写盘，于是后续所有追加都写进了一个没有头部的文件。但 **VS Code 从不回头修复已经损坏的文件**——它们会一直打不开；相关的持久化问题直到 2026 年 6 月还在陆续修补（[#319183](https://github.com/microsoft/vscode/pull/319183)、[#322806](https://github.com/microsoft/vscode/pull/322806)），而且在当前版本上仍能复现新的损坏（见下）。本工具就是为这些文件而生的。
 
-### 上游现状——最后核实于 2026-07-20
+### 上游现状——最后核实于 2026-07-23
 
 - 跟踪此问题的官方 issue [microsoft/vscode#308730](https://github.com/microsoft/vscode/issues/308730) **仍处于 open 状态**：已有指派人，但没有里程碑，也没有关联的修复 PR。
-- VS Code **1.128.1、1.129.0、1.129.1** 三个版本都没有包含任何聊天会话存储相关的修复；磁盘格式未变，会话数据格式版本仍为 `3`。
+- 从 VS Code **1.128.1 到 1.130.0** 的各版本都没有包含任何聊天会话存储相关的修复；磁盘格式未变，会话数据格式版本仍为 `3`。
 - **在 VS Code 1.129.1 上这个损坏依然会发生。** 依本人经验，最容易触发的场景是：关闭对话窗口后不作停留、立刻退出 VS Code——会话日志还没来得及写完。
+- 保存路径自身也有一个缺陷：[`chatSessionOperationLog.ts`](https://github.com/microsoft/vscode/blob/1.130.0/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts) 中 `inputState.mode` 的比较器——`(a, b) => a.id === b.id`——不做空值保护就解引用（1.129.1、1.130.0 与 `main` 分支逐字节一致），因此头部缺少 `inputState.mode` 的会话**能打开、却再也保存不上**。本工具 ≤ 1.0.0 合成的头部恰好就是这个形态；v1.1.0 补上了该字段并会重建旧头部（见常见问题）。
 - 目前**仍然没有其他公开工具**会修复损坏会话文件的内容（已再次核查 GitHub 与全网）；除本工具外，修复方法依旧只以手工步骤的形式存在于上面两个 issue 的讨论里。
 
 ## 脚本做什么
 
 1. **定位** VS Code 稳定版 / Insiders / VSCodium 的所有会话存储目录：各工作区会话、空窗口会话、跨窗口转移的会话。
-2. **扫描**每个 `*.jsonl` 会话文件，识别官方 issue 中记录的两种损坏变体：
-   - 首行不是 `kind:0` 初始化记录（最常见），或
-   - 文件开头混入了 UTF-8 BOM，导致 VS Code 的 JSON 解析器直接拒绝。
+2. **扫描**每个 `*.jsonl` 会话文件，识别三种缺陷变体：
+   - 首行不是 `kind:0` 初始化记录（最常见——会话打不开），或
+   - 文件开头混入了 UTF-8 BOM，导致 VS Code 的 JSON 解析器直接拒绝（打不开），或
+   - 首行头部合法但缺少 `inputState.mode`——正是本工具 v1.1.0 之前合成的形态。会话**能打开**，但每次保存都失败（`error diffing at .inputState.mode`；每个窗口弹一次"序列化聊天会话以进行存储时出错"对话框，之后静默失败），修复后新增的消息在窗口关闭时丢失。
 3. **修复**每个被标记的文件——先写入 `<文件>.jsonl.bak` 备份，然后：
-   - 补上一条合成的最小 `kind:0` 记录，其中带有正确的会话 ID（数据格式版本 3——VS Code 自该存储出现以来写入的唯一版本，见下文）；和/或
-   - 去掉 BOM 重写文件。
+   - 补上一条合成的最小 `kind:0` 记录，其中带有正确的会话 ID（数据格式版本 3——VS Code 自该存储出现以来写入的唯一版本，见下文）；
+   - 去掉 BOM 重写文件；和/或
+   - 用当前模板重建缺 mode 的头部，保留会话 ID（取自文件名）与原 `creationDate`——但**仅当**旧头部与本工具旧版模板逐字符一致时才动手；其他缺 mode 的头部只跳过并报告，绝不重写。
    文件中已有的聊天内容以原始字节流复制到新头部之后，逐字节保留；新头部中的消息列表是**空的**，后续各行重放之后还原的正是你原来的对话。
 4. 对每个**修复候选**先校验后替换：被标记文件的每一行都逐行流式通过 JSON 解析校验（VS Code 反正读不了的文件绝不会被盲目"修复"），修复副本先写入临时文件生成并复核，再替换原文件——文件系统支持时为原子替换。原文件永远不会被原地改写。
 
 被标记的文件中，损坏超出"缺首行"范围的——`kind:0` 记录不是合法的首行头部、存在不是合法 JSON 的行、或存在 VS Code 的 JavaScript 读取器不认识的记录（`kind` 按大小写敏感匹配、必须是已知类型 0–3 的数字，并带有该类型必需的对象型 `v` 或数组型 `k`）——会被**跳过并报告**，绝不瞎猜。健康会话使用了本工具不认识的数据格式版本的存储位置同理：报告并保持原样，而不是"修复"成工具无法担保的格式。
 
-注意逐行检查只作用于修复候选。首行与 BOM 状态本就正常的文件直接按健康报告、不做全文扫描——因此"健康"的含义是"没有本工具修复的两类损坏"，而不是"保证能打开"。
+注意逐行检查只作用于修复候选。首行、BOM 状态与 `inputState.mode` 本就正常的文件直接按健康报告、不做全文扫描——因此"健康"的含义是"没有本工具修复的几类缺陷"，而不是"保证能打开"。
 
 ## 使用方法
 
@@ -112,6 +115,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Repair-CopilotChatSession.
   - `Log file is missing an initial entry`（VS Code ≥ 1.117）
   - `Cannot read properties of undefined (reading 'requests')` / `(reading 'inputState')`（更早版本）
   - `Malformed session data in <路径>`
+- 或者（此前修复过的会话）弹出对话框：**"序列化聊天会话以进行存储时出错。如果窗口关闭，会话将丢失。"** 附带 `TypeError: error diffing at .inputState.mode: Cannot read properties of undefined (reading 'id')`——这就是第三种缺陷。对话框每个窗口只弹一次，之后每次保存都在静默失败。
 - 或者直接用 `-DryRun` 跑一遍本脚本——它会按存储位置逐一报告损坏的会话文件，并且不改动任何东西。
 
 ## 症状不一样？相关工具索引
@@ -121,6 +125,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Repair-CopilotChatSession.
 | 症状                     | 可能原因                                                | 工具                                                                                                                |
 |------------------------|-----------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|
 | 历史里**能看到**会话，**点击没反应** | 会话文件丢失 `kind:0` 首行，或开头混入 BOM                        | **[vscode-copilot-chat-doctor](https://github.com/dongshunyao/vscode-copilot-chat-doctor)**（本项目）                  |
+| 会话能打开，但弹**"序列化聊天会话以进行存储时出错"**且新消息关窗即丢 | 头部缺少 `inputState.mode`（如经本工具 ≤ 1.0.0 修复过） | **[vscode-copilot-chat-doctor](https://github.com/dongshunyao/vscode-copilot-chat-doctor)**（本项目，≥ 1.1.0）        |
 | 历史列表**空了** / 更新后会话不见了  | `state.vscdb` 里的 `chat.ChatSessionStore.index` 索引损坏 | [jeziellopes/vscdb-fix](https://github.com/jeziellopes/vscdb-fix)                                                 |
 | **重命名/移动项目文件夹**后历史消失   | 工作区哈希变了，会话遗留在旧哈希目录里                                 | [5a9awneh/Browse-CopilotChats](https://github.com/5a9awneh/Browse-CopilotChats)                                   |
 | 会话能打开但**卡在"回复中"**      | `state.vscdb` 里残留的 `lastResponseState`              | [djdefi/vscode-copilot-session-recovery](https://github.com/djdefi/vscode-copilot-session-recovery)               |
@@ -141,12 +146,13 @@ VS Code 用一种*对象变更日志*（[`objectMutationLog.ts`](https://github.
 
 打开会话时，VS Code 先读第一行拿到基础状态，再把后面每一行依次重放上去。没有第一行 → 没有可重放的基底 → 加载抛异常，会话存储层把异常吞掉，历史条目就成了"死"的。
 
-因此修复也是最小化的：把合法的第一行还给这份日志。合成记录里包含正确的 `sessionId`（取自文件名）、`creationDate`（取自文件创建时间）、格式 `version` 3，以及**空的** `requests`/`inputState`——因为你真正的消息都还躺在下面的 `kind:1`/`kind:2` 行里，重放时会原样重建。不无中生有，也不丢任何东西。
+因此修复也是最小化的：把合法的第一行还给这份日志。合成记录里包含正确的 `sessionId`（取自文件名）、`creationDate`（取自文件创建时间）、格式 `version` 3、空的 `requests` 列表和一个默认 `inputState`（无附件，mode 为 `agent`——VS Code 自己的默认值）——因为你真正的消息都还躺在下面的 `kind:1`/`kind:2` 行里，重放时会原样重建。不无中生有，也不丢任何东西。
 
-如果你在审计这个脚本，有两个设计点值得说明：
+如果你在审计这个脚本，有三个设计点值得说明：
 
 - 头部记录是**合成的，绝不从别的会话复制**。照抄某个健康会话的首行（一个很诱人的捷径）可能将那个会话的消息和标题泄漏进被修复的会话——因为 `kind:2` 记录是在基础状态之上*追加*的。
 - 仅支持数据格式版本 `3`——VS Code 自该存储出现以来写入的唯一版本（见 [`chatModel.ts`](https://github.com/microsoft/vscode/blob/1034bf7d3f02faedb7dc0c083fcb43079b3c71e7/src/vs/workbench/contrib/chat/common/model/chatModel.ts)）。如果你的健康会话出现了其他版本号，脚本会报告并拒绝修复该位置，而不是合成一个它无法担保的头部。
+- 合成头部**必须带上 `inputState.mode`**。每次保存时，VS Code 都会用从磁盘加载的状态与内存状态做 diff，而 `mode` 的比较器——[`chatSessionOperationLog.ts`](https://github.com/microsoft/vscode/blob/1.130.0/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts) 中的 `(a, b) => a.id === b.id`——不做空值保护就读取 `.id`，是该 schema 里唯一不做保护的比较器。因此缺 `mode` 的头部能正常打开，却让**每次保存都抛异常**。本工具 ≤ 1.0.0 写出的头部缺这个字段；≥ 1.1.0 会写入它并重建旧头部——仅当旧头部与旧版模板逐字符一致时才动手，绝不重写非本工具生成的头部。
 
 ## 常见问题
 
@@ -158,6 +164,9 @@ VS Code 用一种*对象变更日志*（[`objectMutationLog.ts`](https://github.
 
 **修复之后还是打不开？**
 那你的文件多半是别的坏法——对照上面[《症状不一样？》](#症状不一样相关工具索引)那张表，也看看脚本输出里的 `[已跳过]` 条目。欢迎带上（脱敏后的）`.jsonl` 首行内容来提 issue。
+
+**修复过的会话弹出"序列化聊天会话以进行存储时出错 … error diffing at .inputState.mode"？**
+这个会话是本工具 ≤ 1.0.0 修复的，那时合成的头部缺少 `inputState.mode`——VS Code 的保存路径会在它上面崩溃。对话框每个窗口只弹一次，之后每次保存都在静默失败，修复后新增的消息会在窗口关闭时丢失。请更新到 ≥ 1.1.0 再跑一遍脚本：它会原地重建该头部（保留会话 ID 与原 `creationDate`，头部之下的内容逐字节不动），会话就能重新保存了。
 
 **以后的 VS Code 版本还需要这个工具吗？**
 目前来看需要。一个损坏机制已在 VS Code 1.117 修复，此后到 2026 年 6 月仍在陆续修补持久化相关 bug——但在 1.129.1 上依然能复现新的损坏（典型场景：关闭对话后立刻退出 VS Code）。而且无论何时损坏的文件都会永远坏着，VS Code 不会回头修复——这正是本工具的职责。跟踪此问题的官方 issue（[#308730](https://github.com/microsoft/vscode/issues/308730)）最后一次核实（2026-07-20）时仍处于 open 状态。

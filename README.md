@@ -6,7 +6,7 @@
 
 > **Scope:** GitHub Copilot Chat **inside Visual Studio Code** (Stable / Insiders / VSCodium). Not for Microsoft Copilot (Windows / Edge / M365), and not for GitHub Copilot in Visual Studio, JetBrains IDEs, Xcode, or the Copilot CLI — they store their chats differently.
 
-A single-file PowerShell script that repairs VS Code GitHub Copilot chat sessions that **show up in the chat history list but silently refuse to open when clicked**.
+A single-file PowerShell script that repairs VS Code GitHub Copilot chat sessions that **show up in the chat history list but silently refuse to open when clicked**. Since v1.1.0 it also repairs sessions that **open fine but can no longer be saved** ("Error serializing chat session for storage … error diffing at .inputState.mode") — the aftermath of headers this tool itself wrote before v1.1.0; see the FAQ.
 
 - Works on Windows PowerShell 5.1 **and** PowerShell 7+ (Windows, macOS, Linux)
 - Scans VS Code Stable, Insiders, and VSCodium automatically
@@ -43,28 +43,31 @@ The **first line** of that file must be a `{"kind":0,...}` record holding the in
 
 Microsoft fixed one cause of the corruption in VS Code 1.117 ([microsoft/vscode#309292](https://github.com/microsoft/vscode/pull/309292), April 2026): a failed disk write used to leave the in-memory log convinced it had already written the initial record, so every later append went into a headerless file. But **already-corrupted files are never repaired by VS Code** — they simply stay unopenable — related corruption reports were still being fixed as late as June 2026 ([#319183](https://github.com/microsoft/vscode/pull/319183), [#322806](https://github.com/microsoft/vscode/pull/322806)), and fresh corruption can still be reproduced on current builds (see below). This tool exists for those files.
 
-### Upstream status — last verified 2026-07-20
+### Upstream status — last verified 2026-07-23
 
 - The tracking issue [microsoft/vscode#308730](https://github.com/microsoft/vscode/issues/308730) is **still open**: assigned, but with no milestone and no linked fix.
-- VS Code **1.128.1, 1.129.0 and 1.129.1** all shipped without any chat-session storage fix. The on-disk format is unchanged, and the session schema version is still `3`.
+- VS Code **1.128.1 through 1.130.0** all shipped without any chat-session storage fix. The on-disk format is unchanged, and the session schema version is still `3`.
 - **The corruption still occurs on VS Code 1.129.1.** In my experience, it most often strikes when a chat is closed and VS Code is quit immediately afterward, before the session log is fully written.
+- The save path has a defect of its own: the `inputState.mode` comparator in [`chatSessionOperationLog.ts`](https://github.com/microsoft/vscode/blob/1.130.0/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts) — `(a, b) => a.id === b.id` — dereferences without a null guard (byte-identical in 1.129.1, 1.130.0 and `main`), so a stored session whose header lacks `inputState.mode` **opens but can never be saved again**. Headers synthesized by this tool ≤ 1.0.0 had exactly that shape; v1.1.0 writes the field and rebuilds the old headers (see the FAQ).
 - Still **no other published tool** repairs the content of a corrupted session file (re-checked on GitHub and the wider web) — the fix otherwise continues to exist only as manual instructions inside the issues above.
 
 ## What the script does
 
 1. **Locates** every chat session storage folder for VS Code Stable / Insiders / VSCodium: per-workspace sessions, empty-window sessions, and transferred sessions.
-2. **Scans** each `*.jsonl` session file and flags the two documented corruption variants:
-   - the first line is not a `kind:0` initialization record (the common case), or
-   - the file starts with a stray UTF-8 BOM, which VS Code's JSON parser rejects.
+2. **Scans** each `*.jsonl` session file and flags three defect variants:
+   - the first line is not a `kind:0` initialization record (the common case — the session will not open), or
+   - the file starts with a stray UTF-8 BOM, which VS Code's JSON parser rejects (will not open), or
+   - the first line is a valid header that lacks `inputState.mode` — the shape this tool itself synthesized before v1.1.0. The session **opens**, but every save fails (`error diffing at .inputState.mode`; an "Error serializing chat session for storage" dialog once per window, silent failures afterwards) and messages added after the repair are lost when the window closes.
 3. **Repairs** each flagged file — after writing a `<file>.jsonl.bak` backup:
-   - prepends a synthesized, minimal `kind:0` record carrying the correct session id (schema version 3 — the only version VS Code has ever written to this store; see below), and/or
-   - rewrites the file without the BOM.
+   - prepends a synthesized, minimal `kind:0` record carrying the correct session id (schema version 3 — the only version VS Code has ever written to this store; see below),
+   - rewrites the file without the BOM, and/or
+   - rebuilds a mode-less header with the current template, keeping the session id (from the file name) and the original `creationDate` — but **only** when the old header matches this tool's former template character for character; any other mode-less header is skipped and reported rather than rewritten.
    The existing chat content is copied behind the new header as a raw byte stream, preserved byte-for-byte; the header contains an **empty** message list, so the replay of the following lines rebuilds exactly your conversation.
 4. **Validates** each repair candidate before replacing it: every line of the flagged file is streamed through a JSON parse (a file VS Code could not read anyway is never blindly "fixed"), and the repaired copy is built and checked in a temporary file which then replaces the original — an atomic replacement where the file system supports it. The original file is never modified in place.
 
 Flagged files that are damaged beyond "missing header" — a `kind:0` record anywhere but a valid line-1 header, a line that is not valid JSON, or a record VS Code's JavaScript reader would not recognize (`kind` matched case-sensitively, a number among the known kinds 0–3, carrying the object `v` or array `k` its kind requires) — are deliberately **skipped and reported**, never guessed at. The same goes for storage locations whose healthy sessions use a schema version this tool does not know: they are reported and left alone instead of being "repaired" into a format the tool cannot vouch for.
 
-Note the line-by-line checks run on repair candidates only. A file whose first line and BOM state already check out is reported healthy without a full scan — so "healthy" means "free of the two corruptions this tool repairs", not "guaranteed to open".
+Note the line-by-line checks run on repair candidates only. A file whose first line, BOM state and `inputState.mode` already check out is reported healthy without a full scan — so "healthy" means "free of the defects this tool repairs", not "guaranteed to open".
 
 ## Usage
 
@@ -112,6 +115,7 @@ Then restart VS Code or run **Developer: Reload Window** from the Command Palett
   - `Log file is missing an initial entry` (VS Code ≥ 1.117)
   - `Cannot read properties of undefined (reading 'requests')` / `(reading 'inputState')` (older builds)
   - `Malformed session data in <path>`
+- Or (after an earlier repair) a dialog appears: **"Error serializing chat session for storage. The session will be lost if the window is closed."** with `TypeError: error diffing at .inputState.mode: Cannot read properties of undefined (reading 'id')` — that is the third defect. The dialog shows once per window; afterwards every save keeps failing silently.
 - Or just run this script with `-DryRun` — it reports every broken session file, per storage location, without changing anything.
 
 ## Not your problem? Related tools
@@ -121,6 +125,7 @@ Different symptoms have different causes — and different (great) tools. This t
 | Symptom                                                      | Likely cause                                                         | Tool                                                                                                              |
 |--------------------------------------------------------------|----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|
 | Session **listed** in history, **click does nothing**        | Session file lost its `kind:0` first line, or has a stray BOM        | **[vscode-copilot-chat-doctor](https://github.com/dongshunyao/vscode-copilot-chat-doctor)** (this project)        |
+| Session opens, but an **"Error serializing chat session for storage" dialog** appears and new messages vanish on close | Header lacks `inputState.mode` (e.g. repaired by this tool ≤ 1.0.0)   | **[vscode-copilot-chat-doctor](https://github.com/dongshunyao/vscode-copilot-chat-doctor)** (this project, ≥ 1.1.0) |
 | History list is **empty** / sessions missing after an update | Corrupted `chat.ChatSessionStore.index` in `state.vscdb`             | [jeziellopes/vscdb-fix](https://github.com/jeziellopes/vscdb-fix)                                                 |
 | History gone after **renaming/moving the project folder**    | Workspace-hash changed; sessions are orphaned in the old hash folder | [5a9awneh/Browse-CopilotChats](https://github.com/5a9awneh/Browse-CopilotChats)                                   |
 | Session opens but is **stuck** ("responding" forever)        | Stale `lastResponseState` in `state.vscdb`                           | [djdefi/vscode-copilot-session-recovery](https://github.com/djdefi/vscode-copilot-session-recovery)               |
@@ -141,12 +146,13 @@ VS Code persists a chat session as an *object mutation log* ([`objectMutationLog
 
 To open a session, VS Code reads line 1 for the base state and replays every following line on top. No line 1 → nothing to replay onto → the load throws, the store catches and swallows it, and the history entry becomes a dead click.
 
-The repair is therefore minimal: give the log a valid line 1 again. The synthesized record contains the right `sessionId` (from the file name), a `creationDate` (from the file's creation time), schema `version` 3, and *empty* `requests`/`inputState` — because your actual messages are all still sitting in the `kind:1`/`kind:2` lines below and are rebuilt by the replay. Nothing is invented, nothing is lost.
+The repair is therefore minimal: give the log a valid line 1 again. The synthesized record contains the right `sessionId` (from the file name), a `creationDate` (from the file's creation time), schema `version` 3, an empty `requests` list and a default `inputState` (no attachments, mode `agent` — VS Code's own default) — because your actual messages are all still sitting in the `kind:1`/`kind:2` lines below and are rebuilt by the replay. Nothing is invented, nothing is lost.
 
-Two design notes, in case you're auditing the script:
+Three design notes, in case you're auditing the script:
 
 - The header is **synthesized, never copied from another session**. Copying a healthy session's first line (a tempting shortcut) can leak that session's messages and title into the repaired one, because `kind:2` records *append* to whatever the base state contains.
 - Only schema version `3` is supported — the only version VS Code has ever written to this store (per [`chatModel.ts`](https://github.com/microsoft/vscode/blob/1034bf7d3f02faedb7dc0c083fcb43079b3c71e7/src/vs/workbench/contrib/chat/common/model/chatModel.ts)). If your healthy sessions ever carry a different version number, the script reports it and refuses to repair that location, rather than synthesizing a header it cannot vouch for.
+- The synthesized header **must include `inputState.mode`**. On every save, VS Code diffs the state it loaded from disk against the live state, and the `mode` comparator — `(a, b) => a.id === b.id` in [`chatSessionOperationLog.ts`](https://github.com/microsoft/vscode/blob/1.130.0/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts) — reads `.id` without a null guard, the only comparator in that schema that doesn't. A header without `mode` therefore opens fine but makes **every save throw**. Headers written by this tool ≤ 1.0.0 lacked the field; ≥ 1.1.0 writes it and rebuilds the old headers — only when they match the former template character for character, so a header this tool did not create is never rewritten.
 
 ## FAQ
 
@@ -158,6 +164,9 @@ Yes — and the script enforces it: while a VS Code process is detected, repair 
 
 **Sessions still don't open after repairing?**
 Then your files likely failed differently — check the table in [Not your problem?](#not-your-problem-related-tools) above, and the `[SKIPPED]` lines in the script output. Opening an issue with your (redacted) `.jsonl` first lines is welcome.
+
+**VS Code shows "Error serializing chat session for storage … error diffing at .inputState.mode" after a repair?**
+That session was repaired by version ≤ 1.0.0 of this tool, whose synthesized header lacked `inputState.mode` — VS Code's save path crashes on it. The dialog appears once per window; afterwards every save keeps failing silently, and messages added after the repair are lost when the window closes. Update to ≥ 1.1.0 and run the script again: it rebuilds that header in place (session id and original `creationDate` preserved, everything below the header byte-for-byte intact), and the session becomes saveable again.
 
 **Will this still be needed in future VS Code versions?**
 For now, yes. One corruption mechanism was fixed in VS Code 1.117 and more persistence bugs were patched through June 2026 — yet fresh corruption is still reproducible on 1.129.1 (typically: close a chat, quit VS Code right away). And a file corrupted at any point stays broken forever until repaired; VS Code never fixes them retroactively. The tracking issue ([#308730](https://github.com/microsoft/vscode/issues/308730)) was still open when last checked (2026-07-20).

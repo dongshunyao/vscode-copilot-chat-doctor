@@ -4,6 +4,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-07-23
+
+### Fixed
+- The synthesized `kind:0` header now includes
+  `"mode":{"id":"agent","kind":"agent"}` (VS Code's own default) inside
+  `inputState`. Headers written by 1.0.0 lacked `inputState.mode`, and
+  VS Code's incremental session store compares that field with a
+  comparator that is not null-safe (`(a, b) => a.id === b.id` in
+  `chatSessionOperationLog.ts` - byte-identical in 1.129.1 and 1.130.0,
+  and still on `main`): the repaired session opened fine, but every save
+  failed with "Error serializing chat session for storage ... error
+  diffing at .inputState.mode: Cannot read properties of undefined
+  (reading 'id')" - a dialog shown once per window, silent failures
+  afterwards - and messages added after the repair were lost when the
+  window closed.
+
+### Added
+- Detection and repair of that third defect class, "opens but cannot be
+  saved": a session whose line-1 header is valid (schema version 3) but
+  whose `inputState` lacks `mode` (or carries `"mode":null`) is now
+  classified as broken, and the header is rebuilt with the session id
+  taken from the file name and the original `creationDate` preserved;
+  every line below the header is copied byte-for-byte, and the usual
+  backup / validate-then-swap machinery applies. The rebuild only runs
+  when the existing header matches the template this tool synthesized up
+  to 1.0.0 character for character - a mode-less header this tool did not
+  create is skipped and reported instead of rewritten. Headers of unknown
+  schema versions are not judged (the version gate still applies).
+- Test coverage for the new defect class: rebuild correctness (id /
+  creationDate / tail preservation), idempotency, backup, the
+  foreign-header skip, and the schema-version gate - the suite is now
+  105 assertions.
+
 ## [1.0.0] - 2026-07-20
 
 Initial public release.
